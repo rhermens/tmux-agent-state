@@ -31,7 +31,7 @@ in
     ];
 
     systemd.user.services.tmux-agent-state = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
-      Unit.Description = "Watch Pi and Claude Code activity in tmux";
+      Unit.Description = "Watch coding agent activity in tmux";
       Service = {
         ExecStart = executable;
         Environment = [

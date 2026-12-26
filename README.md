@@ -1,6 +1,6 @@
 # tmux-agent-state
 
-A plugin-free Rust watcher for Pi and Claude Code activity in native tmux `choose-tree`. It writes activity and completion markers directly to tmux without sending keys to agents or requiring extensions.
+A plugin-free Rust watcher for Pi, Claude Code, Codex CLI, and Antigravity CLI (`agy`) activity in native tmux `choose-tree`. It writes activity and completion markers directly to tmux without sending keys to agents or requiring extensions.
 
 ## Run
 
@@ -82,7 +82,7 @@ The watcher never clears either marker. Keep your existing tmux acknowledgement 
 
 ## Enable OSC progress
 
-The watcher prefers [OSC 9;4 progress sequences](https://conemu.github.io/en/AnsiEscapeCodes.html#ConEmu_specific_OSC) from panes with one identified agent. tmux processes these sequences and exposes the result as [`pane_pb_state`](https://libtmux.org/en/tmux/latest/catalog/formats/pane_pb_state/). The watcher reads this state, not the escape sequences themselves.
+The watcher prefers [OSC 9;4 progress sequences](https://conemu.github.io/en/AnsiEscapeCodes.html#ConEmu_specific_OSC) when the identified agent uses them to report active turns. tmux processes these sequences and exposes the result as [`pane_pb_state`](https://libtmux.org/en/tmux/latest/catalog/formats/pane_pb_state/). The watcher reads this state, not the escape sequences themselves.
 
 - **Pi:** In `/settings`, turn on **Terminal progress**. See [`terminal.showTerminalProgress` in the Pi settings reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md). It defaults to off.
 - **Claude Code:** In `/config`, check that **Terminal progress bar** is on. See [`terminalProgressBarEnabled` in the Claude Code settings reference](https://code.claude.com/docs/en/settings-reference#terminalprogressbarenabled). It defaults to on, but emission depends on terminal support.
@@ -98,10 +98,12 @@ The watcher treats `normal` and `indeterminate` as working. It treats `hidden` a
 ## How detection works
 
 - Each poll lists panes with `list-panes -a` and takes one process snapshot with `sysinfo`. The watcher looks for agents at the pane PID and among its descendants.
-- Without a usable progress signal, a Claude Code title starting with a busy spinner means `working`; `✳ ` means `idle`.
+- Without a usable progress signal, a busy spinner in the terminal title means `working` for Claude Code or Codex. The `✳` title prefix means `idle` only for Claude Code.
 - If neither signal classifies the agent, `capture-pane -p` reads the current application grid, not scrollback. The watcher does not log or save screen content.
   - Pi: a recognized working indicator near the prompt means `working`. A recognized editor frame and footer without that indicator means `idle`. The classifier also recognizes the default pi-vim bottom label, pi-lens widget, and Todos panel if present.
   - Claude Code: `esc to interrupt` in the footer below the live prompt means `working`. A stock shortcut or permission-mode hint without a working cue means `idle`.
+  - Codex: A working or interrupt indicator near the prompt means `working`. The stock shortcut footer without a working cue means `idle`.
+  - Antigravity: `esc to cancel` in the prompt footer means `working`; `? for shortcuts` means `idle`. The watcher ignores [Antigravity’s OSC progress bar](https://antigravity.google/docs/cli/statusline/#terminal-progress-bar-osc-94) because it does not distinguish an active turn from idle.
 - Ambiguous captures and multiple agent branches in the same pane report `unknown`. Agents launched by an already identified agent do not count as separate branches.
 - The watcher writes activity labels only when they change. It clears the pane label when the agent exits or the pane dies. It clears the session label when no agent remains. Stopping the watcher leaves the last labels in tmux until the next run.
 
@@ -133,4 +135,4 @@ cargo build --locked
 bash tests/smoke-tmux.sh
 ```
 
-The smoke test uses isolated tmux servers and simulated Pi and Claude Code processes. It covers both socket selectors, the full default pulse cycle, a TOML override, state transitions, stale cleanup, capture filtering, and no writes when the label is unchanged. On tmux servers that expose OSC progress, it checks that progress overrides a conflicting Claude Code title. The test also checks completion markers for viewed windows, attached sessions, and linked windows.
+The smoke test uses isolated tmux servers and simulated Pi, Claude Code, Codex, and Antigravity processes. It covers both socket selectors, the full default pulse cycle, a TOML override, state transitions, stale cleanup, capture filtering, and no writes when the label is unchanged. On tmux servers that expose OSC progress, it checks that progress overrides a conflicting Claude Code title. The test also checks completion markers for viewed windows, attached sessions, and linked windows.

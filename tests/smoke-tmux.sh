@@ -247,4 +247,42 @@ done
 [[ $(server display-message -p -t "$osc_pane" '#{@notify}:#{@session_notify}') == 1:1 ]]
 touch "$work/osc-exit"
 wait_for_state "$osc_pane" ''
+
+for agent in codex agy; do
+    cat > "$work/$agent" <<'EOF'
+rule='────────────────────────────────────────'
+if [[ ${0##*/} == codex ]]; then prompt='›'; else prompt='>'; fi
+render() {
+    printf '\033[2J\033[H'
+    if [[ $1 == working && $prompt == '›' ]]; then
+        printf '%s\n' '• Working (1s • esc to interrupt)'
+    fi
+    printf '%s\n' "$rule" "$prompt " "$rule"
+    if [[ $1 == working && $prompt == '>' ]]; then
+        printf '%s\n' '-- INSERT -- esc to cancel           auto · Gemini Neon · high'
+    else
+        printf '%s\n' '? for shortcuts'
+    fi
+}
+render idle
+while [[ ! -e "$FIXTURE/new-agents-start" ]]; do sleep 0.05; done
+render working
+while [[ ! -e "$FIXTURE/new-agents-finish" ]]; do sleep 0.05; done
+render idle
+while [[ ! -e "$FIXTURE/new-agents-exit" ]]; do sleep 0.05; done
+EOF
+done
+codex_pane=$(server new-window -d -t source: -P -F '#{pane_id}' 'bash "$FIXTURE/host" codex')
+agy_pane=$(server new-window -d -t source: -P -F '#{pane_id}' 'bash "$FIXTURE/host" agy')
+wait_for_state "$codex_pane" ○
+wait_for_state "$agy_pane" ○
+touch "$work/new-agents-start"
+wait_for_state "$codex_pane" "$working_pattern"
+wait_for_state "$agy_pane" "$working_pattern"
+touch "$work/new-agents-finish"
+wait_for_state "$codex_pane" ○
+wait_for_state "$agy_pane" ○
+touch "$work/new-agents-exit"
+wait_for_state "$codex_pane" ''
+wait_for_state "$agy_pane" ''
 printf 'Isolated tmux smoke test passed\n'

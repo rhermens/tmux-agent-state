@@ -28,7 +28,7 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = {
-    description = "Watch Pi and Claude Code activity in tmux";
+    description = "Watch coding agent activity in tmux";
     mainProgram = "tmux-agent-state";
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };

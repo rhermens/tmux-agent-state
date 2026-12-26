@@ -1,5 +1,5 @@
 {
-  description = "Watch Pi and Claude Code activity in tmux";
+  description = "Watch coding agent activity in tmux";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

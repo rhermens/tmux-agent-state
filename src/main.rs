@@ -13,7 +13,7 @@ use std::time::Instant;
 use tmux::{Socket, parse_snapshot};
 
 #[derive(Debug, Parser)]
-#[command(about = "Watch Pi and Claude Code activity in tmux")]
+#[command(about = "Watch coding agent activity in tmux")]
 struct Cli {
     /// Run one poll and exit.
     #[arg(long)]
@@ -32,6 +32,8 @@ struct Cli {
 enum Agent {
     Pi,
     ClaudeCode,
+    Codex,
+    Antigravity,
 }
 
 #[derive(Default)]
@@ -111,6 +113,7 @@ fn poll(
             Presence::Agent(agent, pid) => {
                 let identity = (agent, pid);
                 let progress = classify_progress(
+                    agent,
                     pane.progress,
                     previous.osc_progress.get(pane.id) == Some(&identity),
                 );

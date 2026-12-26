@@ -93,6 +93,8 @@ fn named_agent(name: &str) -> Option<Agent> {
     match name {
         "pi" => Some(Agent::Pi),
         "claude" | ".claude-wrapped" => Some(Agent::ClaudeCode),
+        "codex" | ".codex-wrapped" => Some(Agent::Codex),
+        "agy" | ".agy-wrapped" => Some(Agent::Antigravity),
         _ => None,
     }
 }
@@ -108,6 +110,12 @@ fn script_agent(script: &str) -> Option<Agent> {
         {
             Some(Agent::ClaudeCode)
         }
+        "codex.js"
+            if script == "@openai/codex/bin/codex.js"
+                || script.ends_with("/@openai/codex/bin/codex.js") =>
+        {
+            Some(Agent::Codex)
+        }
         _ => None,
     })
 }
@@ -121,28 +129,20 @@ fn agent_kind<'a>(comm: &str, mut args: impl Iterator<Item = &'a str>) -> Option
     };
 
     let mut args = args.peekable();
-    if agent == Agent::ClaudeCode
-        && matches!(
-            args.peek(),
-            Some(
-                &("auth"
-                    | "doctor"
-                    | "mcp"
-                    | "plugin"
-                    | "plugins"
-                    | "install"
-                    | "update"
-                    | "upgrade"
-                    | "setup-token")
-            )
-        )
+    if args
+        .peek()
+        .is_some_and(|command| noninteractive_command(agent, command))
     {
         return None;
     }
     while let Some(arg) = args.next() {
         match (agent, arg) {
             (_, "--") => break,
-            (_, "-p" | "--print" | "-h" | "--help" | "-v" | "--version") => return None,
+            (_, "-h" | "--help" | "-v" | "-V" | "--version") => return None,
+            (Agent::Pi | Agent::ClaudeCode | Agent::Antigravity, "-p" | "--print") => {
+                return None;
+            }
+            (Agent::Antigravity, "--prompt" | "--hub") => return None,
             (Agent::Pi, "--export" | "--list-models" | "--mode=json" | "--mode=rpc") => {
                 return None;
             }
@@ -151,6 +151,72 @@ fn agent_kind<'a>(comm: &str, mut args: impl Iterator<Item = &'a str>) -> Option
         }
     }
     Some(agent)
+}
+
+fn noninteractive_command(agent: Agent, command: &str) -> bool {
+    match agent {
+        Agent::Pi => false,
+        Agent::ClaudeCode => matches!(
+            command,
+            "auth"
+                | "doctor"
+                | "mcp"
+                | "plugin"
+                | "plugins"
+                | "install"
+                | "update"
+                | "upgrade"
+                | "setup-token"
+        ),
+        Agent::Codex => matches!(
+            command,
+            "exec"
+                | "e"
+                | "review"
+                | "login"
+                | "logout"
+                | "mcp"
+                | "mcp-server"
+                | "plugin"
+                | "app-server"
+                | "exec-server"
+                | "remote-control"
+                | "completion"
+                | "update"
+                | "doctor"
+                | "sandbox"
+                | "debug"
+                | "queue"
+                | "archive"
+                | "delete"
+                | "unarchive"
+                | "migrate-rollouts"
+                | "migrate-nfs-db"
+                | "features"
+                | "help"
+        ),
+        Agent::Antigravity => matches!(
+            command,
+            "acp"
+                | "agent"
+                | "agents"
+                | "changelog"
+                | "conversations"
+                | "help"
+                | "install"
+                | "login"
+                | "logout"
+                | "mcp"
+                | "mic-serve"
+                | "models"
+                | "plugin"
+                | "plugins"
+                | "remote-control"
+                | "server"
+                | "update"
+                | "usage"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -207,6 +273,34 @@ mod tests {
             processes.presence(20),
             Presence::Agent(Agent::ClaudeCode, 21)
         );
+    }
+
+    #[test]
+    fn recognizes_interactive_codex_and_antigravity() {
+        for (name, args, agent) in [
+            ("codex", &["codex", "-p", "work"][..], Agent::Codex),
+            (
+                "node",
+                &["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"],
+                Agent::Codex,
+            ),
+            ("agy", &["agy", "--no-server"], Agent::Antigravity),
+        ] {
+            assert_eq!(agent_kind(name, args.iter().copied()), Some(agent));
+        }
+    }
+
+    #[test]
+    fn ignores_codex_and_antigravity_commands_without_a_tui() {
+        for (name, args) in [
+            ("codex", &["codex", "exec", "hi"][..]),
+            ("codex", &["codex", "app-server"]),
+            ("agy", &["agy", "server", "run"]),
+            ("agy", &["agy", "--prompt", "hi"]),
+            ("agy", &["agy", "--hub"]),
+        ] {
+            assert_eq!(agent_kind(name, args.iter().copied()), None);
+        }
     }
 
     #[test]
