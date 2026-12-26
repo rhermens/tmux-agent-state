@@ -1,0 +1,220 @@
+use std::collections::{BTreeSet, HashMap};
+use tmux_interface::{CapturePane, ListClients, ListPanes, SetOption, Tmux, TmuxCommand};
+
+// Match titles inside tmux so titles containing delimiters never enter the pane list.
+const PANE_FORMAT: &str = concat!(
+    "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{window_id}\t#{session_id}\t#{@agent_state}\t",
+    "#{@agent_session_state}\t#{pane_pb_state}\t",
+    "#{?#{m/r:^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◑◒◓] ,#{pane_title}},working,",
+    "#{?#{m/r:^✳ ,#{pane_title}},idle,}}",
+);
+const STATE_OPTION: &str = "@agent_state";
+const SESSION_STATE_OPTION: &str = "@agent_session_state";
+
+#[derive(Default)]
+pub enum Socket {
+    #[default]
+    Default,
+    Name(String),
+    Path(String),
+}
+
+pub struct Pane<'a> {
+    pub id: &'a str,
+    pub pid: u32,
+    pub dead: bool,
+    state: Option<&'a str>,
+    pub progress: &'a str,
+    pub title_state: &'a str,
+    window: &'a str,
+    pub sessions: Vec<&'a str>,
+}
+
+#[derive(Default)]
+pub struct Snapshot<'a> {
+    pub panes: Vec<Pane<'a>>,
+    pub sessions: HashMap<&'a str, Option<&'a str>>,
+}
+
+impl Socket {
+    fn run<'a>(&'a self, cmd: TmuxCommand<'a>, action: &str) -> Result<String, String> {
+        let tmux = Tmux::with_command(cmd);
+        let tmux = match self {
+            Self::Default => tmux,
+            Self::Name(name) => tmux.socket_name(name.as_str()),
+            Self::Path(path) => tmux.socket_path(path.as_str()),
+        };
+        let output = tmux
+            .output()
+            .map_err(|error| format!("{action}: {error}"))?
+            .0;
+        if !output.status.success() {
+            return Err(format!(
+                "{action}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    pub fn list(&self) -> Result<String, String> {
+        self.run(
+            ListPanes::new().all().format(PANE_FORMAT).build(),
+            "list panes",
+        )
+    }
+
+    pub fn capture(&self, id: &str) -> Result<String, String> {
+        // With no -S/-E or -M, tmux captures the application's current grid, not history or copy mode.
+        self.run(
+            CapturePane::new().stdout().target_pane(id).build(),
+            &format!("capture {id}"),
+        )
+    }
+
+    pub fn sync_pane(&self, pane: &Pane<'_>, label: Option<&str>, errors: &mut Vec<String>) {
+        self.sync_option(
+            SetOption::new()
+                .pane()
+                .target_pane(pane.id)
+                .option(STATE_OPTION),
+            pane.state,
+            label,
+            &format!("update pane {}", pane.id),
+            errors,
+        );
+    }
+
+    pub fn sync_session(
+        &self,
+        id: &str,
+        current: Option<&str>,
+        label: Option<&str>,
+        errors: &mut Vec<String>,
+    ) {
+        self.sync_option(
+            SetOption::new()
+                .target_pane(id)
+                .option(SESSION_STATE_OPTION),
+            current,
+            label,
+            &format!("update session {id}"),
+            errors,
+        );
+    }
+
+    fn sync_option(
+        &self,
+        cmd: SetOption<'_>,
+        current: Option<&str>,
+        desired: Option<&str>,
+        action: &str,
+        errors: &mut Vec<String>,
+    ) {
+        // Compare with tmux so a restart also clears stale options.
+        if current == desired {
+            return;
+        }
+        let cmd = match desired {
+            Some(value) => cmd.value(value),
+            None => cmd.unset(),
+        };
+        if let Err(error) = self.run(cmd.build(), action) {
+            errors.push(error);
+        }
+    }
+
+    pub fn notify_finished(&self, finished: &[&Pane<'_>], errors: &mut Vec<String>) {
+        let clients = match self.run(
+            ListClients::new()
+                .format("#{window_id}\t#{session_id}")
+                .build(),
+            "list clients",
+        ) {
+            Ok(clients) => clients,
+            Err(error) => {
+                errors.push(error);
+                return;
+            }
+        };
+        let (active_windows, active_sessions): (BTreeSet<_>, BTreeSet<_>) = clients
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .unzip();
+        let windows: BTreeSet<_> = finished.iter().map(|pane| pane.window).collect();
+        let sessions: BTreeSet<_> = finished
+            .iter()
+            .flat_map(|pane| pane.sessions.iter().copied())
+            .collect();
+        for window in windows.difference(&active_windows) {
+            let cmd = SetOption::new()
+                .window()
+                .target_pane(*window)
+                .option("@notify")
+                .value("1");
+            if let Err(error) = self.run(cmd.build(), &format!("notify window {window}")) {
+                errors.push(error);
+            }
+        }
+        for session in sessions.difference(&active_sessions) {
+            let cmd = SetOption::new()
+                .target_pane(*session)
+                .option("@session_notify")
+                .value("1");
+            if let Err(error) = self.run(cmd.build(), &format!("notify session {session}")) {
+                errors.push(error);
+            }
+        }
+    }
+}
+
+pub fn parse_snapshot(list: &str) -> Result<Snapshot<'_>, String> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let mut snapshot = Snapshot::default();
+    for line in list.lines() {
+        let mut fields = line.splitn(9, '\t');
+        let invalid = || "unexpected tmux list-panes output".to_owned();
+        let id = fields
+            .next()
+            .filter(|s| {
+                s.strip_prefix('%')
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+            })
+            .ok_or_else(invalid)?;
+        let pid = fields
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(invalid)?;
+        let dead = match fields.next() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => return Err(invalid()),
+        };
+        let window = fields.next().ok_or_else(invalid)?;
+        let session = fields.next().ok_or_else(invalid)?;
+        let state = fields.next().ok_or_else(invalid)?;
+        let session_state = fields.next().ok_or_else(invalid)?;
+        let progress = fields.next().ok_or_else(invalid)?;
+        let title_state = fields.next().ok_or_else(invalid)?;
+        snapshot
+            .sessions
+            .entry(session)
+            .or_insert_with(|| Some(session_state).filter(|s| !s.is_empty()));
+        if let Some(&index) = seen.get(id) {
+            snapshot.panes[index].sessions.push(session);
+        } else {
+            seen.insert(id, snapshot.panes.len());
+            snapshot.panes.push(Pane {
+                id,
+                pid,
+                dead,
+                state: Some(state).filter(|s| !s.is_empty()),
+                progress,
+                title_state,
+                window,
+                sessions: vec![session],
+            });
+        }
+    }
+    Ok(snapshot)
+}

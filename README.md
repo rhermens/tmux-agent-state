@@ -1,0 +1,136 @@
+# tmux-agent-state
+
+A plugin-free Rust watcher for Pi and Claude Code activity in native tmux `choose-tree`. It writes activity and completion markers directly to tmux without sending keys to agents or requiring extensions.
+
+## Run
+
+Build with Rust 1.88 or later. Run on the same host as tmux, with `tmux` and Linux procps `ps` on `PATH`. Tested with tmux 3.8a, Pi 1.11.0, and Claude Code 2.1.358.
+
+```sh
+cargo build --release --locked
+./target/release/tmux-agent-state
+```
+
+Run one watcher per tmux server. By default, it polls about once per second. Without a socket flag it uses tmux's normal server selection. Use `--once` to run a single poll and exit.
+
+To try it on an isolated server:
+
+```sh
+tmux -L agent-state-test -f /dev/null new-session -d -s demo
+./target/release/tmux-agent-state -L agent-state-test
+```
+
+Attach from another terminal with `tmux -L agent-state-test attach -t demo`, then start `pi` or `claude` normally. Stop the watcher and run `tmux -L agent-state-test kill-server` when done. Use `-S /path/to/socket` to select a socket by path instead.
+
+## Run with Home Manager
+
+Add this flake as an input named `tmux-agent-state`. In your Linux Home Manager configuration, import the module and enable the service:
+
+```nix
+{
+  imports = [ inputs.tmux-agent-state.homeManagerModules.default ];
+  services.tmux-agent-state.enable = true;
+}
+```
+
+This starts a systemd user service for the default tmux server. Use the service instead of a manually started watcher for that server. The service reads the same TOML configuration and leaves your tmux bindings unchanged.
+
+To build without enabling the service, run `nix build path:.` from the checkout.
+
+## Configure the watcher
+
+The bundled [`config.toml`](config.toml) uses a pulse (`⁘` → `⁙` → `·` → `⁙`). To customize it, copy the file to `~/.config/tmux-agent-state/config.toml`. If you set `XDG_CONFIG_HOME`, use that directory instead of `~/.config`.
+
+- `poll_interval_ms`: Positive integer milliseconds between polls. The default is `1000`.
+- `idle_icon`: Icon for an idle agent. The default is `○`.
+- `spinner_frames`: Nonempty array of working icons. No frame may match `idle_icon`.
+
+Use one visible, single-column character other than `;` for the idle icon and each spinner frame. Omitted settings use the bundled defaults. Restart the watcher to apply changes.
+
+## Configure tmux
+
+`@agent_state` shows the configured icon when idle and `unknown` when the watcher cannot classify the pane. While the agent is working, the label advances one frame per poll. With `--once`, it shows the first frame.
+
+1. Add this to `~/.config/tmux/tmux.conf` (or `~/.tmux.conf` if that is the file you use):
+
+   ```tmux
+   # Session activity is calculated by tmux-agent-state.
+   set -g @tree-session-activity '#{?#{!=:#{@agent_session_state},},[#{@agent_session_state}] ,}'
+   set -g @agent-tree-format '#{?pane_format,#{pane_current_command}#{?#{!=:#{@agent_state},}, [#{@agent_state}],},window_format,#{?@notify,[#{@notify}] ,}#{window_name}#{?#{==:#{window_panes},1},#{?#{!=:#{@agent_state},}, [#{@agent_state}],},},#{?@session_notify,[#{@session_notify}] ,}#{E:@tree-session-activity}#{session_windows} windows}'
+   bind A choose-tree -Z -O activity -F '#{E:@agent-tree-format}'
+   ```
+
+2. Reload tmux with `tmux source-file ~/.config/tmux/tmux.conf`. Substitute `~/.tmux.conf` if needed.
+3. Press your tmux prefix, then `A`. Expand a window to see individual pane labels.
+
+If you already have a tree format, add `#{?#{!=:#{@agent_state},}, [#{@agent_state}],}` to its pane branch. Add `#{?@notify,[#{@notify}] ,}` to its window branch and `#{?@session_notify,[#{@session_notify}] ,}` to its session branch.
+
+Reserve `@agent_state` for panes and `@agent_session_state` for sessions. The session label prioritizes working over unknown, then idle. A linked window contributes to every session that contains it.
+
+## Completion notifications
+
+When the watcher sees the same agent go directly from `working` to `idle` across consecutive polls, it sets:
+
+- `@notify` on the window if no tmux client is viewing it.
+- `@session_notify` on each session containing the window if no tmux client is attached to that session.
+
+Both options are set to `1`.
+
+The watcher never clears either marker. Keep your existing tmux acknowledgement hooks to clear them. If you want the watcher to be the only source, disable the Pi notification extension and Claude Code `Stop` notification hooks separately.
+
+`--once` and the first poll after startup cannot emit completion markers. A turn that goes through `unknown` before `idle` or finishes between polls may not emit a marker. Unlike agent hooks, the watcher infers completion from terminal state.
+
+## Enable OSC progress
+
+The watcher prefers [OSC 9;4 progress sequences](https://conemu.github.io/en/AnsiEscapeCodes.html#ConEmu_specific_OSC) from identified foreground agents. tmux processes these sequences and exposes the result as [`pane_pb_state`](https://libtmux.org/en/tmux/latest/catalog/formats/pane_pb_state/). The watcher reads this state, not the escape sequences themselves.
+
+- **Pi:** In `/settings`, turn on **Terminal progress**. See [`terminal.showTerminalProgress` in the Pi settings reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md). It defaults to off.
+- **Claude Code:** In `/config`, check that **Terminal progress bar** is on. See [`terminalProgressBarEnabled` in the Claude Code settings reference](https://code.claude.com/docs/en/settings-reference#terminalprogressbarenabled). It defaults to on, but emission depends on terminal support.
+
+To check whether progress reaches tmux, run this while an agent is working:
+
+```sh
+tmux list-panes -a -F '#{pane_id} #{pane_pb_state} #{@agent_state}'
+```
+
+The watcher treats `normal` and `indeterminate` as working. It treats `hidden` as idle only after seeing active progress from the same agent process on the previous poll. If OSC progress is unavailable, the watcher falls back to the signals below.
+
+## How detection works
+
+- Each poll lists panes with `list-panes -a` and takes one process snapshot. The watcher checks the pane PID and same-terminal descendants, even when `pane_current_command` reports a shell.
+- Without a usable progress signal, a Claude Code title starting with a busy spinner means `working`; `✳ ` means `idle`.
+- If neither signal classifies the agent, `capture-pane -p` reads the current application grid, not scrollback. The watcher does not log or save screen content.
+  - Pi: a recognized working indicator near the prompt means `working`. A recognized editor frame and footer without that indicator means `idle`. The classifier also recognizes the default pi-vim bottom label, pi-lens widget, and Todos panel if present.
+  - Claude Code: `esc to interrupt` in the footer below the live prompt means `working`. A stock shortcut or permission-mode hint without a working cue means `idle`.
+- Ambiguous captures and identified agents outside the foreground group report `unknown`.
+- The watcher writes activity labels only when they change. It clears the pane label when the agent exits or the pane dies. It clears the session label when no agent remains. Stopping the watcher leaves the last labels in tmux until the next run.
+
+`tmux_interface` 0.4 provides builders for list, capture, and pane-scoped set/unset. Its `-L` and `-S` support works with the same commands, so the watcher does not need a raw tmux fallback. Process enumeration uses a direct `ps` command.
+
+### Limits
+
+- Process detection is local and heuristic. SSH, containers with separate PID namespaces, detached processes, and unfamiliar wrappers or process names may hide an agent. Known noninteractive flags are excluded when visible in `ps`.
+- Screen detection uses stock prompts and footers. Narrow panes, dialogs, customized status lines, and other UI versions may hide cues. If the busy indicator is hidden while the idle cues remain visible, screen capture cannot distinguish the states.
+- Work that starts and finishes between polls may be missed. Process and pane snapshots are not atomic; transient states can persist until the next poll.
+
+## Troubleshooting
+
+If `choose-tree` shows no labels, check the pane and session options directly:
+
+```sh
+tmux list-panes -a -F '#{pane_id} #{pane_current_command} #{@agent_state}'
+tmux list-sessions -F '#{session_name} #{@agent_session_state}'
+```
+
+If the watcher uses `-L` or `-S`, pass the same flag to `tmux`. A blank value means no state is set. `unknown` means the watcher detected the agent but could not classify its activity. If the option has a value but the tree shows no label, check the pane branch of `@tree-format`.
+
+## Tests
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked
+bash tests/smoke-tmux.sh
+```
+
+The smoke test uses isolated tmux servers and simulated Pi and Claude Code processes. It covers both socket selectors, the full default pulse cycle, a TOML override, state transitions, stale cleanup, capture filtering, and no writes when the label is unchanged. On tmux servers that expose OSC progress, it checks that progress overrides a conflicting Claude Code title. The test also checks completion markers for viewed windows, attached sessions, and linked windows.
