@@ -1,113 +1,87 @@
 use crate::Agent;
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
+use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Presence {
     Absent,
-    Obscured,
-    Foreground(Agent, u32),
+    Ambiguous,
+    Agent(Agent, u32),
 }
 
 #[derive(Default)]
 pub struct Processes {
-    by_pid: HashMap<u32, Process>,
+    agents: HashMap<u32, Agent>,
     children: HashMap<u32, Vec<u32>>,
-}
-
-struct Process {
-    tty: String,
-    agent: Option<Agent>,
-    foreground: bool,
-    alive: bool,
 }
 
 impl Processes {
     pub fn snapshot() -> Result<Self, String> {
-        let output = Command::new("ps")
-            .args([
-                "-ww",
-                "-e",
-                "-o",
-                "pid=,ppid=,pgid=,tpgid=,stat=,tty=,comm=,args=",
-            ])
-            .output()
-            .map_err(|error| format!("run ps: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "ps failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .without_tasks()
+                .with_cmd(UpdateKind::Always),
+        );
+        if system.processes().is_empty() {
+            return Err("empty process snapshot".into());
         }
-        Self::parse(&String::from_utf8_lossy(&output.stdout))
-    }
 
-    fn parse(snapshot: &str) -> Result<Self, String> {
         let mut processes = Self::default();
-        for line in snapshot.lines().filter(|line| !line.trim().is_empty()) {
-            let mut fields = line.split_whitespace();
-            let (Some(pid), Some(ppid), Some(pgid), Some(tpgid), Some(stat), Some(tty), Some(comm)) = (
-                fields.next().and_then(|s| s.parse::<u32>().ok()),
-                fields.next().and_then(|s| s.parse::<u32>().ok()),
-                fields.next().and_then(|s| s.parse::<i32>().ok()),
-                fields.next().and_then(|s| s.parse::<i32>().ok()),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-            ) else {
-                return Err("unexpected ps output".into());
-            };
-            processes.by_pid.insert(
-                pid,
-                Process {
-                    tty: tty.into(),
-                    agent: agent_kind(comm, fields),
-                    foreground: pgid > 0 && pgid == tpgid && !stat.starts_with(['T', 't']),
-                    alive: !stat.starts_with(['Z', 'X', 'x']),
-                },
+        for process in system.processes().values() {
+            processes.record(
+                process.pid().as_u32(),
+                process.parent().map(|pid| pid.as_u32()),
+                process.status(),
+                process.name().to_str().unwrap_or_default(),
+                process
+                    .cmd()
+                    .iter()
+                    .map(|arg| arg.to_str().unwrap_or_default()),
             );
-            processes.children.entry(ppid).or_default().push(pid);
-        }
-        if processes.by_pid.is_empty() {
-            return Err("empty ps snapshot".into());
         }
         Ok(processes)
     }
 
+    fn record<'a>(
+        &mut self,
+        pid: u32,
+        parent: Option<u32>,
+        status: ProcessStatus,
+        name: &str,
+        args: impl Iterator<Item = &'a str>,
+    ) {
+        if let Some(parent) = parent {
+            self.children.entry(parent).or_default().push(pid);
+        }
+        if !matches!(status, ProcessStatus::Zombie | ProcessStatus::Dead)
+            && let Some(agent) = agent_kind(name, args)
+        {
+            self.agents.insert(pid, agent);
+        }
+    }
+
     pub fn presence(&self, pane_pid: u32) -> Presence {
-        let Some(root) = self.by_pid.get(&pane_pid).filter(|root| root.tty != "?") else {
-            return Presence::Absent;
-        };
         let mut stack = vec![pane_pid];
         let mut visited = HashSet::new();
-        let mut found = false;
-        let mut foreground = None;
-        let mut multiple_foreground = false;
+        let mut presence = Presence::Absent;
         while let Some(pid) = stack.pop() {
             if !visited.insert(pid) {
                 continue;
             }
-            let process = &self.by_pid[&pid];
-            if process.alive
-                && process.tty == root.tty
-                && let Some(agent) = process.agent
-            {
-                found = true;
-                if process.foreground && foreground.replace((agent, pid)).is_some() {
-                    multiple_foreground = true;
+            if let Some(&agent) = self.agents.get(&pid) {
+                if presence != Presence::Absent {
+                    return Presence::Ambiguous;
                 }
-                // Ignore another agent invoked by an already identified agent or its tools.
-                continue;
-            }
-            if let Some(children) = self.children.get(&pid) {
+                presence = Presence::Agent(agent, pid);
+                // Ignore other agents launched by this agent or its tools.
+            } else if let Some(children) = self.children.get(&pid) {
                 stack.extend(children);
             }
         }
-        match (found, foreground, multiple_foreground) {
-            (_, Some((agent, pid)), false) => Presence::Foreground(agent, pid),
-            (true, _, _) => Presence::Obscured,
-            (false, _, _) => Presence::Absent,
-        }
+        presence
     }
 }
 
@@ -183,82 +157,97 @@ fn agent_kind<'a>(comm: &str, mut args: impl Iterator<Item = &'a str>) -> Option
 mod tests {
     use super::*;
 
+    fn sleeping(processes: &mut Processes, pid: u32, parent: u32, name: &str, args: &[&str]) {
+        processes.record(
+            pid,
+            Some(parent),
+            ProcessStatus::Sleep,
+            name,
+            args.iter().copied(),
+        );
+    }
+
     #[test]
     fn finds_pi_below_shell_and_wrapper() {
-        let processes = Processes::parse(
-            "\
-10 1 10 12 Ss pts/0 zsh zsh
-11 10 12 12 S+ pts/0 wrapper /bin/wrapper
-12 11 12 12 Sl+ pts/0 node node /lib/pi-coding-agent/dist/cli.js
-13 12 12 12 Sl+ pts/0 pi pi\n",
-        )
-        .unwrap();
-        assert_eq!(processes.presence(10), Presence::Foreground(Agent::Pi, 12));
-        assert_eq!(processes.presence(12), Presence::Foreground(Agent::Pi, 12));
+        let mut processes = Processes::default();
+        sleeping(&mut processes, 11, 10, "wrapper", &["/bin/wrapper"]);
+        sleeping(
+            &mut processes,
+            12,
+            11,
+            "node",
+            &["node", "/path with spaces/pi-coding-agent/dist/cli.js"],
+        );
+        sleeping(&mut processes, 13, 12, "pi", &["pi"]);
+
+        assert_eq!(processes.presence(10), Presence::Agent(Agent::Pi, 12));
+        assert_eq!(processes.presence(12), Presence::Agent(Agent::Pi, 12));
     }
 
     #[test]
-    fn finds_native_and_npm_claude_code_below_shells() -> Result<(), String> {
-        let processes = Processes::parse(
-            "\
-10 1 10 10 Ss+ pts/0 zsh zsh
-11 10 10 10 Sl+ pts/0 .claude-wrapped /etc/profiles/per-user/roy/bin/claude
-20 1 20 21 Ss pts/1 zsh zsh
-21 20 21 21 Sl+ pts/1 node node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js
-30 1 30 32 Ss pts/2 zsh zsh
-31 30 31 32 S pts/2 pi pi
-32 30 32 32 Sl+ pts/2 claude claude\n",
-        )?;
-        for (pid, agent_pid) in [(10, 11), (20, 21), (30, 32)] {
-            assert_eq!(
-                processes.presence(pid),
-                Presence::Foreground(Agent::ClaudeCode, agent_pid)
-            );
+    fn finds_native_and_npm_claude_code_below_shells() {
+        let mut processes = Processes::default();
+        sleeping(&mut processes, 11, 10, ".claude-wrapped", &["/bin/claude"]);
+        sleeping(
+            &mut processes,
+            21,
+            20,
+            "node",
+            &[
+                "node",
+                "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            ],
+        );
+
+        assert_eq!(
+            processes.presence(10),
+            Presence::Agent(Agent::ClaudeCode, 11)
+        );
+        assert_eq!(
+            processes.presence(20),
+            Presence::Agent(Agent::ClaudeCode, 21)
+        );
+    }
+
+    #[test]
+    fn ignores_headless_and_unrelated_commands() {
+        let mut processes = Processes::default();
+        for (index, (name, args)) in [
+            ("claude", &["claude", "--print", "hi"][..]),
+            ("claude", &["claude", "mcp", "serve"]),
+            ("grep", &["grep", "claude"]),
+            ("node", &["node", "/tmp/other/cli.js", "claude"]),
+            ("pi", &["pi", "--mode", "rpc"]),
+            ("pi", &["pi", "-p", "hi"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sleeping(&mut processes, 11 + index as u32, 10, name, args);
         }
-        Ok(())
+        assert_eq!(processes.presence(10), Presence::Absent);
     }
 
     #[test]
-    fn ignores_headless_and_unrelated_claude_commands() -> Result<(), String> {
-        let processes = Processes::parse(
-            "\
-10 1 10 10 Ss+ pts/0 zsh zsh
-11 10 10 10 Sl+ pts/0 claude claude --print hi
-12 10 10 10 S+ pts/0 claude claude mcp serve
-13 10 10 10 S+ pts/0 grep grep claude
-14 10 10 10 S+ pts/0 node node /tmp/other/cli.js claude\n",
-        )?;
-        assert_eq!(processes.presence(10), Presence::Absent);
-        Ok(())
-    }
-
-    #[test]
-    fn ignores_command_text_zombies_and_other_terminals() {
-        let processes = Processes::parse(
-            "\
-10 1 10 10 Ss+ pts/0 zsh zsh
-11 10 10 10 S+ pts/0 grep grep pi
-12 10 10 10 Z+ pts/0 pi [pi] <defunct>
-13 10 13 13 Sl+ pts/1 pi pi
-14 10 10 10 Sl+ pts/0 pi pi --mode rpc
-15 10 10 10 Sl+ pts/0 pi pi -p hi\n",
-        )
-        .unwrap();
-        assert_eq!(processes.presence(10), Presence::Absent);
+    fn ignores_zombies_but_matches_suspended_agents() {
+        let mut processes = Processes::default();
+        processes.record(
+            11,
+            Some(10),
+            ProcessStatus::Zombie,
+            "claude",
+            ["claude"].into_iter(),
+        );
+        processes.record(12, Some(10), ProcessStatus::Stop, "pi", ["pi"].into_iter());
+        assert_eq!(processes.presence(10), Presence::Agent(Agent::Pi, 12));
         assert_eq!(processes.presence(99), Presence::Absent);
     }
 
     #[test]
-    fn treats_background_and_stopped_pi_as_obscured() {
-        let processes = Processes::parse(
-            "\
-10 1 10 10 Ss+ pts/0 zsh zsh
-11 10 11 10 Sl pts/0 pi pi
-20 1 20 21 Ss pts/1 zsh zsh
-21 20 21 21 Tl+ pts/1 pi pi\n",
-        )
-        .unwrap();
-        assert_eq!(processes.presence(10), Presence::Obscured);
-        assert_eq!(processes.presence(20), Presence::Obscured);
+    fn two_agent_branches_are_ambiguous() {
+        let mut processes = Processes::default();
+        sleeping(&mut processes, 11, 10, "pi", &["pi"]);
+        sleeping(&mut processes, 12, 10, "claude", &["claude"]);
+        assert_eq!(processes.presence(10), Presence::Ambiguous);
     }
 }

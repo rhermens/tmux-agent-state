@@ -6,6 +6,7 @@
 }:
 let
   cfg = config.services.tmux-agent-state;
+  executable = lib.getExe cfg.package;
 in
 {
   options.services.tmux-agent-state = {
@@ -24,15 +25,15 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = pkgs.stdenv.hostPlatform.isLinux;
-        message = "services.tmux-agent-state requires Linux.";
+        assertion = pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.isDarwin;
+        message = "services.tmux-agent-state requires Linux or macOS.";
       }
     ];
 
     systemd.user.services.tmux-agent-state = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       Unit.Description = "Watch Pi and Claude Code activity in tmux";
       Service = {
-        ExecStart = lib.getExe cfg.package;
+        ExecStart = executable;
         Environment = [
           # tmux replaces tab delimiters in list-panes output without a UTF-8 locale.
           "LC_ALL=C.UTF-8"
@@ -42,6 +43,19 @@ in
         RestartSec = "5s";
       };
       Install.WantedBy = [ "default.target" ];
+    };
+
+    launchd.agents.tmux-agent-state = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
+      enable = true;
+      config = {
+        ProgramArguments = [ executable ];
+        EnvironmentVariables = {
+          LC_ALL = "en_US.UTF-8";
+          XDG_CONFIG_HOME = config.xdg.configHome;
+        };
+        RunAtLoad = true;
+        KeepAlive.SuccessfulExit = false;
+      };
     };
   };
 }

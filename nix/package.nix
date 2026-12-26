@@ -2,7 +2,6 @@
   lib,
   rustPlatform,
   makeWrapper,
-  procps,
   tmux,
 }:
 
@@ -25,12 +24,12 @@ rustPlatform.buildRustPackage {
 
   postInstall = ''
     wrapProgram "$out/bin/tmux-agent-state" \
-      --suffix PATH : ${lib.makeBinPath [ tmux procps ]}
+      --suffix PATH : ${lib.makeBinPath [ tmux ]}
   '';
 
   meta = {
     description = "Watch Pi and Claude Code activity in tmux";
     mainProgram = "tmux-agent-state";
-    platforms = lib.platforms.linux;
+    platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
 }

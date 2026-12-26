@@ -107,8 +107,8 @@ fn poll(
         };
         let state = match presence {
             Presence::Absent => None,
-            Presence::Obscured => Some(State::Unknown),
-            Presence::Foreground(agent, pid) => {
+            Presence::Ambiguous => Some(State::Unknown),
+            Presence::Agent(agent, pid) => {
                 let identity = (agent, pid);
                 let progress = classify_progress(
                     pane.progress,

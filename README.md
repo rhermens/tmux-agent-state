@@ -4,7 +4,7 @@ A plugin-free Rust watcher for Pi and Claude Code activity in native tmux `choos
 
 ## Run
 
-Build with Rust 1.88 or later. Run on the same host as tmux, with `tmux` and Linux procps `ps` on `PATH`. Tested with tmux 3.8a, Pi 1.11.0, and Claude Code 2.1.358.
+Build with Rust 1.88 or later. Run on the same Linux or macOS host as tmux, with `tmux` on `PATH`. Tested on Linux with tmux 3.8a, Pi 1.11.0, and Claude Code 2.1.358.
 
 ```sh
 cargo build --release --locked
@@ -24,7 +24,7 @@ Attach from another terminal with `tmux -L agent-state-test attach -t demo`, the
 
 ## Run with Home Manager
 
-Add this flake as an input named `tmux-agent-state`. In your Linux Home Manager configuration, import the module and enable the service:
+Add this flake as an input named `tmux-agent-state`. In your Home Manager configuration, import the module and enable the service:
 
 ```nix
 {
@@ -33,9 +33,9 @@ Add this flake as an input named `tmux-agent-state`. In your Linux Home Manager 
 }
 ```
 
-This starts a systemd user service for the default tmux server. Use the service instead of a manually started watcher for that server. The service reads the same TOML configuration and leaves your tmux bindings unchanged.
+This starts a systemd user service on Linux or a launchd agent on macOS. Both watch the default tmux server. Use the service instead of a manually started watcher for that server. The service reads the same TOML configuration and leaves your tmux bindings unchanged.
 
-To build without enabling the service, run `nix build path:.` from the checkout.
+To build without enabling the service, run `nix build path:.` from the checkout. The flake provides packages for Linux (x86-64 and ARM64) and Apple silicon macOS.
 
 ## Configure the watcher
 
@@ -82,7 +82,7 @@ The watcher never clears either marker. Keep your existing tmux acknowledgement 
 
 ## Enable OSC progress
 
-The watcher prefers [OSC 9;4 progress sequences](https://conemu.github.io/en/AnsiEscapeCodes.html#ConEmu_specific_OSC) from identified foreground agents. tmux processes these sequences and exposes the result as [`pane_pb_state`](https://libtmux.org/en/tmux/latest/catalog/formats/pane_pb_state/). The watcher reads this state, not the escape sequences themselves.
+The watcher prefers [OSC 9;4 progress sequences](https://conemu.github.io/en/AnsiEscapeCodes.html#ConEmu_specific_OSC) from panes with one identified agent. tmux processes these sequences and exposes the result as [`pane_pb_state`](https://libtmux.org/en/tmux/latest/catalog/formats/pane_pb_state/). The watcher reads this state, not the escape sequences themselves.
 
 - **Pi:** In `/settings`, turn on **Terminal progress**. See [`terminal.showTerminalProgress` in the Pi settings reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md). It defaults to off.
 - **Claude Code:** In `/config`, check that **Terminal progress bar** is on. See [`terminalProgressBarEnabled` in the Claude Code settings reference](https://code.claude.com/docs/en/settings-reference#terminalprogressbarenabled). It defaults to on, but emission depends on terminal support.
@@ -93,23 +93,23 @@ To check whether progress reaches tmux, run this while an agent is working:
 tmux list-panes -a -F '#{pane_id} #{pane_pb_state} #{@agent_state}'
 ```
 
-The watcher treats `normal` and `indeterminate` as working. It treats `hidden` as idle only after seeing active progress from the same agent process on the previous poll. If OSC progress is unavailable, the watcher falls back to the signals below.
+The watcher treats `normal` and `indeterminate` as working. It treats `hidden` as idle after seeing active progress from the same agent process, as long as progress remains observable. If OSC progress is unavailable, the watcher falls back to the signals below.
 
 ## How detection works
 
-- Each poll lists panes with `list-panes -a` and takes one process snapshot. The watcher checks the pane PID and same-terminal descendants, even when `pane_current_command` reports a shell.
+- Each poll lists panes with `list-panes -a` and takes one process snapshot with `sysinfo`. The watcher looks for agents at the pane PID and among its descendants.
 - Without a usable progress signal, a Claude Code title starting with a busy spinner means `working`; `✳ ` means `idle`.
 - If neither signal classifies the agent, `capture-pane -p` reads the current application grid, not scrollback. The watcher does not log or save screen content.
   - Pi: a recognized working indicator near the prompt means `working`. A recognized editor frame and footer without that indicator means `idle`. The classifier also recognizes the default pi-vim bottom label, pi-lens widget, and Todos panel if present.
   - Claude Code: `esc to interrupt` in the footer below the live prompt means `working`. A stock shortcut or permission-mode hint without a working cue means `idle`.
-- Ambiguous captures and identified agents outside the foreground group report `unknown`.
+- Ambiguous captures and multiple agent branches in the same pane report `unknown`. Agents launched by an already identified agent do not count as separate branches.
 - The watcher writes activity labels only when they change. It clears the pane label when the agent exits or the pane dies. It clears the session label when no agent remains. Stopping the watcher leaves the last labels in tmux until the next run.
 
-`tmux_interface` 0.4 provides builders for list, capture, and pane-scoped set/unset. Its `-L` and `-S` support works with the same commands, so the watcher does not need a raw tmux fallback. Process enumeration uses a direct `ps` command.
+`tmux_interface` 0.4 provides builders for list, capture, and pane-scoped set/unset. Its `-L` and `-S` support works with the same commands, so the watcher does not need a raw tmux fallback.
 
 ### Limits
 
-- Process detection is local and heuristic. SSH, containers with separate PID namespaces, detached processes, and unfamiliar wrappers or process names may hide an agent. Known noninteractive flags are excluded when visible in `ps`.
+- Process detection is local and heuristic. SSH, containers with separate PID namespaces, detached processes, and unfamiliar wrappers or process names may hide an agent. The watcher skips known noninteractive flags when it can read the command line. It does not check terminal focus, so a background or suspended agent can label its pane.
 - Screen detection uses stock prompts and footers. Narrow panes, dialogs, customized status lines, and other UI versions may hide cues. If the busy indicator is hidden while the idle cues remain visible, screen capture cannot distinguish the states.
 - Work that starts and finishes between polls may be missed. Process and pane snapshots are not atomic; transient states can persist until the next poll.
 
