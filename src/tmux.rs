@@ -1,5 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
-use tmux_interface::{CapturePane, ListClients, ListPanes, SetOption, Tmux, TmuxCommand};
+use tmux_interface::{
+    CapturePane, ListClients, ListPanes, SetHook, SetOption, ShowHooks, Tmux, TmuxCommand,
+};
 
 // Match titles inside tmux so titles containing delimiters never enter the pane list.
 const PANE_FORMAT: &str = concat!(
@@ -10,6 +12,16 @@ const PANE_FORMAT: &str = concat!(
 );
 const STATE_OPTION: &str = "@agent_state";
 const SESSION_STATE_OPTION: &str = "@agent_session_state";
+const ACKNOWLEDGEMENT_HOOKS: [(&str, &str); 2] = [
+    (
+        "session-window-changed",
+        r##"if-shell -F "#{&&:#{session_attached},#{==:#{@notify},1}}" "set-option -qwu @notify""##,
+    ),
+    (
+        "client-session-changed",
+        r##"if-shell -F "#{==:#{@session_notify},1}" "set-option -qu @session_notify" ; if-shell -F "#{==:#{@notify},1}" "set-option -qwu @notify""##,
+    ),
+];
 
 #[derive(Default)]
 pub enum Socket {
@@ -141,27 +153,90 @@ impl Socket {
             .lines()
             .filter_map(|line| line.split_once('\t'))
             .unzip();
-        let windows: BTreeSet<_> = finished.iter().map(|pane| pane.window).collect();
+        let windows: BTreeSet<_> = finished
+            .iter()
+            .map(|pane| pane.window)
+            .filter(|window| !active_windows.contains(window))
+            .collect();
         let sessions: BTreeSet<_> = finished
             .iter()
             .flat_map(|pane| pane.sessions.iter().copied())
+            .filter(|session| !active_sessions.contains(session))
             .collect();
-        for window in windows.difference(&active_windows) {
+        if windows.is_empty() && sessions.is_empty() {
+            return;
+        }
+
+        self.install_acknowledgement_hooks(None, errors);
+        let affected_sessions: BTreeSet<_> = finished
+            .iter()
+            .filter(|pane| windows.contains(pane.window))
+            .flat_map(|pane| pane.sessions.iter().copied())
+            .chain(sessions.iter().copied())
+            .collect();
+        for session in affected_sessions {
+            self.install_acknowledgement_hooks(Some(session), errors);
+        }
+
+        for window in windows {
             let cmd = SetOption::new()
                 .window()
-                .target_pane(*window)
+                .target_pane(window)
                 .option("@notify")
                 .value("1");
             if let Err(error) = self.run(cmd.build(), &format!("notify window {window}")) {
                 errors.push(error);
             }
         }
-        for session in sessions.difference(&active_sessions) {
+        for session in sessions {
             let cmd = SetOption::new()
-                .target_pane(*session)
+                .target_pane(session)
                 .option("@session_notify")
                 .value("1");
             if let Err(error) = self.run(cmd.build(), &format!("notify session {session}")) {
+                errors.push(error);
+            }
+        }
+    }
+
+    fn install_acknowledgement_hooks(&self, session: Option<&str>, errors: &mut Vec<String>) {
+        let show = ShowHooks::new();
+        let append = SetHook::new().append();
+        let (show, append) = match session {
+            Some(id) => (show.target_pane(id), append.target_session(id)),
+            None => (show.global(), append.global()),
+        };
+        let hooks = match self.run(show.build(), "read acknowledgement hooks") {
+            Ok(hooks) => hooks,
+            Err(error) => {
+                errors.push(error);
+                return;
+            }
+        };
+        for (name, command) in ACKNOWLEDGEMENT_HOOKS {
+            let mut matching = hooks
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.strip_prefix(name)?;
+                    if rest.is_empty() {
+                        return Some("");
+                    }
+                    rest.strip_prefix('[')?
+                        .split_once(']')
+                        .map(|(_, cmd)| cmd.trim_start())
+                })
+                .peekable();
+            // A session-local array shadows the global array. Only append locally if
+            // that session already overrides this hook; otherwise use the global hook.
+            if session.is_some() && matching.peek().is_none() {
+                continue;
+            }
+            if !matching.any(|existing| existing == command)
+                && let Err(error) = self.run(
+                    append.clone().hook_name(name).command(command).build(),
+                    &format!("append {name} acknowledgement hook"),
+                )
+            {
                 errors.push(error);
             }
         }

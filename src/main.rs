@@ -55,6 +55,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     let config = config::load()?;
     let spinner = &config.spinner_frames;
+    let idle_icon = config.idle_icon();
     let socket = match (cli.socket_name, cli.socket_path) {
         (Some(name), _) => Socket::Name(name),
         (None, Some(path)) => Socket::Path(path),
@@ -62,7 +63,7 @@ fn run(cli: Cli) -> Result<(), String> {
     };
     let mut observations = Observations::default();
     if cli.once {
-        return poll(&socket, &mut observations, &spinner[0], &config.idle_icon);
+        return poll(&socket, &mut observations, &spinner[0], idle_icon);
     }
 
     let interval = config.poll_interval();
@@ -70,13 +71,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let mut frame = 0;
     loop {
         let start = Instant::now();
-        let error = poll(
-            &socket,
-            &mut observations,
-            &spinner[frame],
-            &config.idle_icon,
-        )
-        .err();
+        let error = poll(&socket, &mut observations, &spinner[frame], idle_icon).err();
         frame = (frame + 1) % spinner.len();
         if error != last_error
             && let Some(message) = &error
@@ -92,7 +87,7 @@ fn poll(
     socket: &Socket,
     observations: &mut Observations,
     spinner: &str,
-    idle_icon: &str,
+    idle_icon: Option<&str>,
 ) -> Result<(), String> {
     let previous = std::mem::take(observations);
     let list = socket.list()?;
@@ -145,7 +140,7 @@ fn poll(
         };
         socket.sync_pane(
             pane,
-            state.map(|s| s.label(spinner, idle_icon)),
+            state.and_then(|s| s.label(spinner, idle_icon)),
             &mut errors,
         );
         if let Some(state) = state {
@@ -156,7 +151,9 @@ fn poll(
         }
     }
     for (id, current) in snapshot.sessions {
-        let desired = session_states.get(id).map(|s| s.label(spinner, idle_icon));
+        let desired = session_states
+            .get(id)
+            .and_then(|s| s.label(spinner, idle_icon));
         socket.sync_session(id, current, desired, &mut errors);
     }
     if !finished.is_empty() {

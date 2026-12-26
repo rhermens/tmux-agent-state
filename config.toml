@@ -1,7 +1,10 @@
 # Milliseconds between polls.
 poll_interval_ms = 1000
 
-# Label for an idle agent.
+# Show a label for idle agents.
+use_idle_icon = false
+
+# Label to show when use_idle_icon is true.
 idle_icon = "○"
 
 # Pulse frames, in display order.

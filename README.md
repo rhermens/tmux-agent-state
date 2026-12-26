@@ -42,14 +42,17 @@ To build without enabling the service, run `nix build path:.` from the checkout.
 The bundled [`config.toml`](config.toml) uses a pulse (`⁘` → `⁙` → `·` → `⁙`). To customize it, copy the file to `~/.config/tmux-agent-state/config.toml`. If you set `XDG_CONFIG_HOME`, use that directory instead of `~/.config`.
 
 - `poll_interval_ms`: Positive integer milliseconds between polls. The default is `1000`.
-- `idle_icon`: Icon for an idle agent. The default is `○`.
+- `use_idle_icon`: Set to `true` to show idle labels. The default is `false`.
+- `idle_icon`: Icon to show when `use_idle_icon` is `true`. The default is `○`.
 - `spinner_frames`: Nonempty array of working icons. No frame may match `idle_icon`.
 
 Use one visible, single-column character other than `;` for the idle icon and each spinner frame. Omitted settings use the bundled defaults. Restart the watcher to apply changes.
 
 ## Configure tmux
 
-`@agent_state` shows the configured icon when idle and `unknown` when the watcher cannot classify the pane. While the agent is working, the label advances one frame per poll. With `--once`, it shows the first frame.
+`@agent_state` advances one frame per poll while an agent is working and shows `unknown` if its activity cannot be classified. With `--once`, it shows the first frame for a working agent.
+
+When `use_idle_icon` is `false`, the watcher unsets `@agent_state` for idle panes and `@agent_session_state` for idle sessions. Completion notifications still work.
 
 1. Add this to `~/.config/tmux/tmux.conf` (or `~/.tmux.conf` if that is the file you use):
 
@@ -76,7 +79,11 @@ When the watcher sees the same agent go directly from `working` to `idle` across
 
 Both options are set to `1`.
 
-The watcher never clears either marker. Keep your existing tmux acknowledgement hooks to clear them. If you want the watcher to be the only source, disable the Pi notification extension and Claude Code `Stop` notification hooks separately.
+When setting a marker, the watcher appends tmux acknowledgement hooks without replacing existing hooks. Selecting a window in an attached session clears `@notify`. Attaching to or switching into a session clears `@session_notify` and `@notify` on its current window. Selecting a window in a detached session does not clear either marker.
+
+The hooks use `session-window-changed` and `client-session-changed`. They apply to the window or session named by the event. If an affected session already overrides one of these hooks, the watcher appends to that session’s hook too.
+
+If you want the watcher to be the only source of completion markers, disable the Pi notification extension and Claude Code `Stop` notification hooks separately.
 
 `--once` and the first poll after startup cannot emit completion markers. A turn that goes through `unknown` before `idle` or finishes between polls may not emit a marker. Unlike agent hooks, the watcher infers completion from terminal state.
 
@@ -135,4 +142,4 @@ cargo build --locked
 bash tests/smoke-tmux.sh
 ```
 
-The smoke test uses isolated tmux servers and simulated Pi, Claude Code, Codex, and Antigravity processes. It covers both socket selectors, the full default pulse cycle, a TOML override, state transitions, stale cleanup, capture filtering, and no writes when the label is unchanged. On tmux servers that expose OSC progress, it checks that progress overrides a conflicting Claude Code title. The test also checks completion markers for viewed windows, attached sessions, and linked windows.
+The smoke test uses isolated tmux servers and simulated Pi, Claude Code, Codex, and Antigravity processes. It covers both socket selectors, the full default pulse cycle, a TOML override, state transitions, stale cleanup, capture filtering, and no writes when the label is unchanged. On tmux servers that expose OSC progress, it checks that progress overrides a conflicting Claude Code title. The test also checks completion markers for viewed and linked windows, session acknowledgement, and preservation of existing hooks.

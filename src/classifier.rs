@@ -13,11 +13,11 @@ pub enum State {
 }
 
 impl State {
-    pub fn label<'a>(self, spinner: &'a str, idle_icon: &'a str) -> &'a str {
+    pub fn label<'a>(self, spinner: &'a str, idle_icon: Option<&'a str>) -> Option<&'a str> {
         match self {
-            Self::Working => spinner,
+            Self::Working => Some(spinner),
             Self::Idle => idle_icon,
-            Self::Unknown => "unknown",
+            Self::Unknown => Some("unknown"),
         }
     }
 }

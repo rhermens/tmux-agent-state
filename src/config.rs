@@ -8,11 +8,16 @@ const DEFAULT_CONFIG: &str = include_str!("../config.toml");
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub spinner_frames: Vec<String>,
-    pub idle_icon: String,
+    idle_icon: String,
+    use_idle_icon: bool,
     poll_interval_ms: NonZeroU64,
 }
 
 impl Config {
+    pub fn idle_icon(&self) -> Option<&str> {
+        self.use_idle_icon.then_some(self.idle_icon.as_str())
+    }
+
     pub fn poll_interval(&self) -> Duration {
         Duration::from_millis(self.poll_interval_ms.get())
     }
@@ -82,8 +87,17 @@ mod tests {
     fn partial_config_retains_previous_defaults() {
         let config = parse(r#"spinner_frames = ["a"]"#).unwrap();
         assert_eq!(config.spinner_frames, ["a"]);
-        assert_eq!(config.idle_icon, "○");
+        assert_eq!(config.idle_icon(), None);
         assert_eq!(config.poll_interval(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn enables_default_or_custom_idle_icon() {
+        let config = parse("use_idle_icon = true").unwrap();
+        assert_eq!(config.idle_icon(), Some("○"));
+
+        let config = parse("use_idle_icon = true\nidle_icon = '●'").unwrap();
+        assert_eq!(config.idle_icon(), Some("●"));
     }
 
     #[test]
