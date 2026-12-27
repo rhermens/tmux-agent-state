@@ -50,7 +50,7 @@ Use one visible, single-column character other than `;` for the idle icon and ea
 
 ## Configure tmux
 
-`@agent_state` advances one frame per poll while an agent is working and shows `unknown` if its activity cannot be classified. With `--once`, it shows the first frame for a working agent.
+The working animation completes one loop per second, regardless of `poll_interval_ms`. The default four-frame pulse runs at 4 FPS. `@agent_state` shows `unknown` when the watcher cannot classify the pane. With `--once`, it shows the first frame for a working agent.
 
 When `use_idle_icon` is `false`, the watcher unsets `@agent_state` for idle panes and `@agent_session_state` for idle sessions. Completion notifications still work.
 

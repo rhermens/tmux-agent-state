@@ -112,6 +112,25 @@ printf '%s\n' 'use_idle_icon = false' > "$config"
 poll
 [[ -z $(state %2) && -z $(server show-options -qv -t idle-only @agent_session_state) ]]
 server kill-session -t idle-only
+
+# A slow detection poll must not slow down the animation.
+printf '%s\n' 'spinner_frames = ["a", "b", "c", "d"]' 'poll_interval_ms = 5000' > "$config"
+: > "$WATCH_TEST_LOG"
+PATH="$work/bin:$PATH" "$watcher" -S "$socket" &
+watcher_pid=$!
+for _ in {1..30}; do
+    [[ $(state %0) != a ]] || break
+    sleep 0.05
+done
+[[ $(state %0) == a ]]
+sleep 1
+kill "$watcher_pid"
+wait "$watcher_pid" || true
+unset watcher_pid
+[[ $(grep -c 'list-panes' "$WATCH_TEST_LOG") == 1 ]]
+updates=$(grep -c 'set-option.*@agent_session_state' "$WATCH_TEST_LOG")
+[[ $updates -ge 3 && $updates -le 6 ]]
+
 printf '%s\n' 'spinner_frames = ["a", "b"]' 'poll_interval_ms = 80' > "$config"
 
 : > "$WATCH_TEST_LOG"
