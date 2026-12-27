@@ -134,7 +134,7 @@ fn poll_snapshot(
         session_states,
         finished,
         capture_errors: mut errors,
-    } = poll_state.update(&snapshot, |id| socket.capture_pane(id))?;
+    } = poll_state.update(snapshot, |id| socket.capture_pane(id))?;
 
     for (pane, state) in pane_states {
         let desired = state.and_then(|s| s.label(spinner, idle_icon));
